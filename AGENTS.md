@@ -2,17 +2,6 @@
 
 ## Prerequisites
 
-### Protocol Buffers
-```bash
-# Install protoc compiler
-# Windows: Download from https://github.com/protocolbuffers/protobuf/releases
-# Linux: sudo apt install protobuf-compiler
-
-# Install Go plugins
-go install google.golang.org/protobuf/cmd/protoc-gen-go@latest
-go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest
-```
-
 ### WinFsp
 - Download and install from https://winfsp.dev/rel/
 - Required for Windows filesystem operations
@@ -23,32 +12,26 @@ go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest
 ## Build Steps
 
 ```bash
-# 1. Generate protobuf code
-protoc --go_out=. --go_opt=paths=source_relative \
-    --go-grpc_out=. --go-grpc_opt=paths=source_relative \
-    keyservice.proto
-
-# 2. Download dependencies
+# 1. Download dependencies
 go mod tidy
 
-# 3. Build (compile only, don't run yet)
+# 2. Build (compile only, don't run yet)
 go build -o win-secrets.exe
 
-# 4. Run tests
+# 3. Run tests
 go test -v ./...
 
-# 5. Run with race detection
+# 4. Run with race detection
 go test -race ./...
 ```
 
-## Running (After SOPS Keyservice is Ready)
+## Running
 
-```bash
-# In WSL2: Start SOPS keyservice
-sops keyservice --network tcp --address 127.0.0.1:5000
+Use an already running WSL distro with `sops` and the required keys available to
+the WSL user. The defaults are `NixOS` and `chuck`.
 
-# In Windows: Mount filesystem
-win-secrets.exe -secrets "\\wsl$\Ubuntu\home\username\secrets.yaml" -mount /run
+```powershell
+.\win-secrets.exe -secrets "$env:TMP\secrets.yaml" -mount C:\run
 ```
 
 ## Build/Lint/Test Commands

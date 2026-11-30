@@ -44,4 +44,4 @@ deps:
 
 # Run with default settings (for local testing)
 run:
-    go run . -keyservice sops-keyservice.lan:5000 -secrets secrets.yaml -mount /run
+    go run . -secrets secrets.yaml -mount /run

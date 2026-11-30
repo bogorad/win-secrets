@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -16,9 +15,6 @@ import (
 
 	"github.com/fsnotify/fsnotify"
 	"github.com/winfsp/cgofuse/fuse"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
-	"gopkg.in/yaml.v3"
 )
 
 // Populated at link time via -ldflags, with sane defaults for dev
@@ -32,7 +28,7 @@ func init() {
 	// Custom help that includes a one-paragraph intro and version
 	flag.Usage = func() {
 		fmt.Fprintf(flag.CommandLine.Output(),
-			"win-secrets mounts a read-only virtual filesystem that exposes individual values from a SOPS-encrypted YAML file as files, decrypting on-demand via a remote SOPS keyservice over gRPC. No plaintext is written to disk; each read triggers decryption of just the requested key path and returns it as file content.\n\n",
+			"win-secrets mounts values from a SOPS-encrypted YAML file as read-only files. It decrypts the file with sops in WSL and caches the result in memory.\n\n",
 		)
 		fmt.Fprintf(flag.CommandLine.Output(), "Version: %s (commit %s, date %s)\n\n", Version, Commit, Date)
 		fmt.Fprintf(flag.CommandLine.Output(), "Usage:\n")
@@ -40,15 +36,7 @@ func init() {
 	}
 }
 
-var (
-	ErrNotFound = errors.New("not found")
-	ErrInternal = errors.New("internal error")
-)
-
-type cachedSecret struct {
-	value     string
-	timestamp time.Time
-}
+var ErrNotFound = errors.New("not found")
 
 const (
 	secretCacheTTL     = 5 * time.Minute
@@ -58,35 +46,32 @@ const (
 
 type SopsFS struct {
 	fuse.FileSystemBase
-	sopsClient   *SopsClient
-	secretsPath  string
-	secretsTree  map[string]interface{}
-	secretsCache map[string]cachedSecret
-	mu           sync.RWMutex
-	watcher      *fsnotify.Watcher
-	stopWatch    chan struct{}
+	loadSecrets   func() (map[string]any, error)
+	secretsPath   string
+	secretsTree   map[string]any
+	secretsLoaded time.Time
+	mu            sync.Mutex
+	watcher       *fsnotify.Watcher
+	stopWatch     chan struct{}
 }
 
-func NewSopsFS(sopsClient *SopsClient, secretsPath string) (*SopsFS, error) {
+// NewSopsFS loads and watches the SOPS file for the mount.
+func NewSopsFS(loadSecrets func() (map[string]any, error), secretsPath string) (*SopsFS, error) {
 	fs := &SopsFS{
-		sopsClient:   sopsClient,
-		secretsPath:  secretsPath,
-		secretsCache: make(map[string]cachedSecret),
-		stopWatch:    make(chan struct{}),
+		loadSecrets: loadSecrets,
+		secretsPath: secretsPath,
+		stopWatch:   make(chan struct{}),
 	}
 
-	if err := fs.refreshSecretsStructure(); err != nil {
-		return nil, fmt.Errorf("failed to load secrets structure: %w", err)
-	}
-
-	// Start background tasks
-	go fs.cacheCleanupLoop()
-
-	// Initialize file watcher
+	// Watch for changes that occur during the initial decrypt.
 	if err := fs.startFileWatcher(); err != nil {
 		log.Printf("[SopsFS] Warning: Failed to start file watcher: %v (continuing without auto-reload)", err)
-		// Non-fatal: filesystem still works, just without auto-reload
 	}
+	if _, err := fs.getSecretsTree(false); err != nil {
+		fs.StopWatcher()
+		return nil, err
+	}
+	go fs.cacheCleanupLoop()
 
 	return fs, nil
 }
@@ -95,41 +80,37 @@ func (fs *SopsFS) cacheCleanupLoop() {
 	ticker := time.NewTicker(cacheCleanupPeriod)
 	defer ticker.Stop()
 
-	for range ticker.C {
-		fs.mu.Lock()
-		now := time.Now()
-		for path, cached := range fs.secretsCache {
-			if now.Sub(cached.timestamp) > secretCacheTTL {
-				delete(fs.secretsCache, path)
-				log.Printf("[CacheCleanup] Removed expired cache entry for %s", path)
+	for {
+		select {
+		case <-fs.stopWatch:
+			return
+		case <-ticker.C:
+			fs.mu.Lock()
+			if time.Since(fs.secretsLoaded) >= secretCacheTTL {
+				fs.secretsTree = nil
 			}
+			fs.mu.Unlock()
 		}
-		fs.mu.Unlock()
 	}
 }
 
-func (fs *SopsFS) refreshSecretsStructure() error {
-	structure, err := fs.sopsClient.GetSecretsStructure(fs.secretsPath)
-	if err != nil {
-		return err
-	}
-
-	fs.mu.Lock()
-	fs.secretsTree = structure
-	fs.mu.Unlock()
-
-	log.Printf("[SopsFS] Loaded secrets structure with %d top-level keys", len(structure))
-	return nil
-}
-
-// invalidateCache clears all cached secrets
-func (fs *SopsFS) invalidateCache() {
+// getSecretsTree serializes decrypts and returns an immutable snapshot.
+func (fs *SopsFS) getSecretsTree(reload bool) (map[string]any, error) {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 
-	count := len(fs.secretsCache)
-	fs.secretsCache = make(map[string]cachedSecret)
-	log.Printf("[SopsFS] Invalidated %d cached secrets", count)
+	if !reload && fs.secretsTree != nil && time.Since(fs.secretsLoaded) < secretCacheTTL {
+		return fs.secretsTree, nil
+	}
+	tree, err := fs.loadSecrets()
+	if err != nil {
+		return nil, err
+	}
+
+	fs.secretsTree = tree
+	fs.secretsLoaded = time.Now()
+	log.Printf("[SopsFS] Loaded %d top-level keys", len(tree))
+	return tree, nil
 }
 
 // startFileWatcher initializes and starts the file watcher for the secrets file
@@ -201,12 +182,11 @@ func (fs *SopsFS) fileWatchLoop(secretsPath string) {
 			debounceTimer = time.AfterFunc(fileWatchDebounce, func() {
 				log.Printf("[FileWatcher] Reloading secrets file...")
 
-				if err := fs.refreshSecretsStructure(); err != nil {
+				if _, err := fs.getSecretsTree(true); err != nil {
 					log.Printf("[FileWatcher] Error reloading secrets: %v", err)
 					return
 				}
 
-				fs.invalidateCache()
 				log.Printf("[FileWatcher] Secrets reloaded successfully")
 			})
 
@@ -226,22 +206,21 @@ func (fs *SopsFS) StopWatcher() {
 	}
 }
 
-func (fs *SopsFS) navigateToPath(keyPath []string) (interface{}, bool) {
-	fs.mu.RLock()
-	defer fs.mu.RUnlock()
-
-	var current interface{} = fs.secretsTree
-	for _, key := range keyPath {
-		m, ok := current.(map[string]interface{})
-		if !ok {
-			return nil, false
-		}
-		current, ok = m[key]
-		if !ok {
-			return nil, false
-		}
+func (fs *SopsFS) lookupPath(path string) (any, int) {
+	keyPath := parseSopsKeyPath(path)
+	if keyPath == nil && path != "/secrets" {
+		return nil, -fuse.ENOENT
 	}
-	return current, true
+	tree, err := fs.getSecretsTree(false)
+	if err != nil {
+		log.Printf("[SopsFS] Error loading secrets: %v", err)
+		return nil, -fuse.EIO
+	}
+	node, exists := navigateToPath(tree, keyPath)
+	if !exists {
+		return nil, -fuse.ENOENT
+	}
+	return node, 0
 }
 
 func (fs *SopsFS) Getattr(path string, stat *fuse.Stat_t, fh uint64) int {
@@ -257,18 +236,9 @@ func (fs *SopsFS) Getattr(path string, stat *fuse.Stat_t, fh uint64) int {
 		return 0
 	}
 
-	if !strings.HasPrefix(path, "/secrets/") {
-		return -2 // ENOENT
-	}
-
-	keyPath := parseSopsKeyPath(path)
-	if keyPath == nil {
-		return -2 // ENOENT
-	}
-
-	node, exists := fs.navigateToPath(keyPath)
-	if !exists {
-		return -2 // ENOENT
+	node, status := fs.lookupPath(path)
+	if status != 0 {
+		return status
 	}
 
 	if _, isMap := node.(map[string]interface{}); isMap {
@@ -290,14 +260,9 @@ func (fs *SopsFS) Open(path string, flags int) (int, uint64) {
 		return -2, 0 // ENOENT
 	}
 
-	keyPath := parseSopsKeyPath(path)
-	if keyPath == nil {
-		return -2, 0 // ENOENT
-	}
-
-	node, exists := fs.navigateToPath(keyPath)
-	if !exists {
-		return -2, 0 // ENOENT
+	node, status := fs.lookupPath(path)
+	if status != 0 {
+		return status, 0
 	}
 
 	if _, isMap := node.(map[string]interface{}); isMap {
@@ -346,34 +311,9 @@ func (fs *SopsFS) Readdir(path string, fill func(name string, stat *fuse.Stat_t,
 		return 0
 	}
 
-	if path == "/secrets" {
-		fs.mu.RLock()
-		defer fs.mu.RUnlock()
-
-		for name, value := range fs.secretsTree {
-			var mode uint32
-			if _, isMap := value.(map[string]interface{}); isMap {
-				mode = fuse.S_IFDIR | 0555
-			} else {
-				mode = fuse.S_IFREG | 0444
-			}
-			fill(name, &fuse.Stat_t{Mode: mode}, 0)
-		}
-		return 0
-	}
-
-	if !strings.HasPrefix(path, "/secrets/") {
-		return -2 // ENOENT
-	}
-
-	keyPath := parseSopsKeyPath(path)
-	if keyPath == nil {
-		return -2 // ENOENT
-	}
-
-	node, exists := fs.navigateToPath(keyPath)
-	if !exists {
-		return -2 // ENOENT
+	node, status := fs.lookupPath(path)
+	if status != 0 {
+		return status
 	}
 
 	m, ok := node.(map[string]interface{})
@@ -401,18 +341,9 @@ func (fs *SopsFS) Opendir(path string) (int, uint64) {
 		return 0, 0
 	}
 
-	if !strings.HasPrefix(path, "/secrets/") {
-		return -2, 0 // ENOENT
-	}
-
-	keyPath := parseSopsKeyPath(path)
-	if keyPath == nil {
-		return -2, 0 // ENOENT
-	}
-
-	node, exists := fs.navigateToPath(keyPath)
-	if !exists {
-		return -2, 0 // ENOENT
+	node, status := fs.lookupPath(path)
+	if status != 0 {
+		return status, 0
 	}
 
 	if _, isMap := node.(map[string]interface{}); !isMap {
@@ -447,71 +378,17 @@ func (fs *SopsFS) readSecret(path string) (string, error) {
 		return "", ErrNotFound
 	}
 
-	if fs.sopsClient == nil {
-		return "", ErrInternal
-	}
-
-	fs.mu.RLock()
-	if cached, ok := fs.secretsCache[path]; ok {
-		if time.Since(cached.timestamp) < secretCacheTTL {
-			fs.mu.RUnlock()
-			log.Printf("[ReadSecret] Cache HIT for %s", path)
-			return cached.value, nil
-		}
-	}
-	fs.mu.RUnlock()
-
-	log.Printf("[ReadSecret] Cache MISS for %s, decrypting...", path)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	secret, err := fs.sopsClient.DecryptKey(ctx, fs.secretsPath, keyPath)
+	tree, err := fs.getSecretsTree(false)
 	if err != nil {
 		return "", err
 	}
-
-	fs.mu.Lock()
-	fs.secretsCache[path] = cachedSecret{
-		value:     secret,
-		timestamp: time.Now(),
-	}
-	fs.mu.Unlock()
-
-	log.Printf("[ReadSecret] Cached decrypted secret for %s", path)
-	return secret, nil
-}
-
-// findTestKeyPath finds a suitable key path for self-testing by looking for the first leaf value
-func findTestKeyPath(secretsPath string) []string {
-	data, err := os.ReadFile(secretsPath)
-	if err != nil {
-		log.Printf("[SelfTest] Cannot read secrets file for test path discovery: %v", err)
-		return nil
-	}
-
-	var root map[string]interface{}
-	if err := yaml.Unmarshal(data, &root); err != nil {
-		log.Printf("[SelfTest] Cannot parse secrets file for test path discovery: %v", err)
-		return nil
-	}
-
-	// Remove sops metadata
-	delete(root, "sops")
-
-	// Find the first leaf path
-	var path []string
-	if findLeafPath(root, &path) {
-		return path
-	}
-
-	log.Printf("[SelfTest] Could not find any leaf values in secrets structure")
-	return nil
+	return extractKey(tree, keyPath)
 }
 
 // findLeafPath recursively finds the first leaf path in the structure
-func findLeafPath(node interface{}, currentPath *[]string) bool {
+func findLeafPath(node any, currentPath *[]string) bool {
 	switch v := node.(type) {
-	case map[string]interface{}:
+	case map[string]any:
 		for key, value := range v {
 			*currentPath = append(*currentPath, key)
 			if findLeafPath(value, currentPath) {
@@ -527,12 +404,16 @@ func findLeafPath(node interface{}, currentPath *[]string) bool {
 }
 
 func main() {
-	keyserviceAddr := flag.String("keyservice", "sops-keyservice.lan:5000", "SOPS keyservice address (tcp://host:port or host:port)")
+	wslDistro := flag.String("wsl-distro", "NixOS", "WSL distribution to run sops in")
+	wslUser := flag.String("wsl-user", "chuck", "WSL user to run sops as")
 	secretsPath := flag.String("secrets", "secrets.yaml", "Path to SOPS-encrypted YAML file")
 	mountPoint := flag.String("mount", "/run", "Mount point")
 	selfTest := flag.Bool("selftest", false, "Run a single decrypt self-test and exit")
-	ksSmoke := flag.Bool("ks-smoketest", false, "Ping keyservice via gRPC (expects error) and exit")
 	showVersion := flag.Bool("version", false, "Print version and exit")
+	flag.Func("keyservice", "Deprecated and ignored", func(string) error {
+		log.Print("-keyservice is deprecated and ignored. Decryption uses WSL.")
+		return nil
+	})
 	flag.Parse()
 
 	// Handle --version early
@@ -541,57 +422,23 @@ func main() {
 		return
 	}
 
-	if *ksSmoke {
-		if err := configureSOPSKeyservice(*keyserviceAddr); err != nil {
-			log.Fatalf("Failed to configure SOPS keyservice: %v", err)
-		}
-
-		endpoint := os.Getenv("SOPS_KEYSERVICE")
-		target := strings.TrimPrefix(endpoint, "tcp://")
-
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-
-		cc, err := grpc.DialContext(ctx, target, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithBlock())
-		if err != nil {
-			log.Fatalf("[Smoke] Dial: %v", err)
-		}
-		defer cc.Close()
-
-		// Test gRPC connectivity by making a call to a non-existent service
-		// This will fail with "unimplemented" if the server is responding
-		err = cc.Invoke(ctx, "/test.TestService/TestMethod", nil, nil)
-		if err == nil {
-			log.Fatalf("[Smoke] unexpected success - server should not implement test service")
-		}
-
-		// Check if it's an "unimplemented" error (good) or connection error (bad)
-		if strings.Contains(err.Error(), "unimplemented") || strings.Contains(err.Error(), "Unimplemented") {
-			log.Printf("[Smoke] OK - server responded with unimplemented (gRPC server is running)")
-		} else {
-			log.Fatalf("[Smoke] FAIL - unexpected error: %v", err)
-		}
-		return
+	sopsClient, err := NewSopsClient(*wslDistro, *wslUser, *secretsPath)
+	if err != nil {
+		log.Fatalf("Failed to resolve secrets path in WSL: %v", err)
 	}
 
 	if *selfTest {
-		if err := configureSOPSKeyservice(*keyserviceAddr); err != nil {
-			log.Fatalf("Failed to configure SOPS keyservice: %v", err)
-		}
-		LogSopsRecipients(*secretsPath)
-		sc, err := NewSopsClient(*keyserviceAddr)
+		tree, err := sopsClient.decrypt()
 		if err != nil {
-			log.Fatalf("Failed to create SOPS client: %v", err)
+			log.Fatalf("[SelfTest] FAIL: %v", err)
 		}
-		defer sc.Close()
 
-		// Try to find a test key path - for now, use a hardcoded path or find first leaf
-		testPath := findTestKeyPath(*secretsPath)
-		if testPath == nil {
+		var testPath []string
+		if !findLeafPath(tree, &testPath) {
 			log.Fatalf("[SelfTest] Could not find a suitable test key path")
 		}
 
-		val, err := sc.DecryptKey(context.Background(), *secretsPath, testPath)
+		val, err := extractKey(tree, testPath)
 		if err != nil {
 			log.Fatalf("[SelfTest] FAIL: %v", err)
 		}
@@ -599,26 +446,16 @@ func main() {
 		return
 	}
 
-	// Remove the error check since we now have a default
 	log.Printf("Starting SOPS Secrets Filesystem Proxy")
-	log.Printf("Keyservice: %s", *keyserviceAddr)
+	log.Printf("WSL distribution: %s, user: %s", *wslDistro, *wslUser)
 	log.Printf("Secrets file: %s", *secretsPath)
 	log.Printf("Mount point: %s", *mountPoint)
 
-	if err := configureSOPSKeyservice(*keyserviceAddr); err != nil {
-		log.Fatalf("Failed to configure SOPS keyservice: %v", err)
-	}
-
-	sopsClient, err := NewSopsClient(*keyserviceAddr)
-	if err != nil {
-		log.Fatalf("Failed to create SOPS client: %v", err)
-	}
-	defer sopsClient.Close()
-
-	fs, err := NewSopsFS(sopsClient, *secretsPath)
+	fs, err := NewSopsFS(sopsClient.decrypt, *secretsPath)
 	if err != nil {
 		log.Fatalf("Failed to create filesystem: %v", err)
 	}
+	defer fs.StopWatcher()
 
 	host := fuse.NewFileSystemHost(fs)
 	host.SetCapReaddirPlus(true)

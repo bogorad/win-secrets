@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -75,148 +76,114 @@ func TestParseSopsKeyPath(t *testing.T) {
 	}
 }
 
-// Note: NewSopsFS test requires real keyservice running - skipped in unit tests
-
-func TestInvalidateCache(t *testing.T) {
-	// Create a mock SopsFS with some cached secrets
-	fs := &SopsFS{
-		secretsCache: make(map[string]cachedSecret),
-	}
-
-	// Add some cached entries
-	fs.secretsCache["/secrets/key1"] = cachedSecret{
-		value:     "value1",
-		timestamp: time.Now(),
-	}
-	fs.secretsCache["/secrets/key2"] = cachedSecret{
-		value:     "value2",
-		timestamp: time.Now(),
-	}
-
-	// Verify cache has entries
-	if len(fs.secretsCache) != 2 {
-		t.Fatalf("Expected 2 cached entries, got %d", len(fs.secretsCache))
-	}
-
-	// Invalidate cache
-	fs.invalidateCache()
-
-	// Verify cache is empty
-	if len(fs.secretsCache) != 0 {
-		t.Errorf("Expected cache to be empty after invalidation, got %d entries", len(fs.secretsCache))
+func TestForwardSlashPath(t *testing.T) {
+	const path = `C:\Users\Test User\AppData\Local\Temp\secrets.yaml`
+	const want = "C:/Users/Test User/AppData/Local/Temp/secrets.yaml"
+	if got := forwardSlashPath(path); got != want {
+		t.Errorf("forwardSlashPath(%q) = %q, want %q", path, got, want)
 	}
 }
 
-func TestFileWatcherDetectsChanges(t *testing.T) {
-	// Create a temporary test file
-	tmpDir := t.TempDir()
-	testFile := filepath.Join(tmpDir, "test-secrets.yaml")
-
-	initialContent := []byte("key1: value1\nkey2: value2\n")
-	if err := os.WriteFile(testFile, initialContent, 0644); err != nil {
-		t.Fatalf("Failed to create test file: %v", err)
-	}
-
-	// Create a mock SopsFS
-	fs := &SopsFS{
-		secretsPath:  testFile,
-		secretsCache: make(map[string]cachedSecret),
-		secretsTree:  map[string]interface{}{"key1": "value1"},
-		stopWatch:    make(chan struct{}),
-	}
-
-	// Add some cached entries
-	fs.secretsCache["/secrets/key1"] = cachedSecret{
-		value:     "value1",
-		timestamp: time.Now(),
-	}
-
-	// Start the file watcher
-	if err := fs.startFileWatcher(); err != nil {
-		t.Fatalf("Failed to start file watcher: %v", err)
-	}
-	defer fs.StopWatcher()
-
-	// Verify cache has an entry
-	if len(fs.secretsCache) != 1 {
-		t.Fatalf("Expected 1 cached entry before modification, got %d", len(fs.secretsCache))
-	}
-
-	// Modify the file
-	modifiedContent := []byte("key1: newvalue1\nkey2: value2\nkey3: value3\n")
-	if err := os.WriteFile(testFile, modifiedContent, 0644); err != nil {
-		t.Fatalf("Failed to modify test file: %v", err)
-	}
-
-	// Wait for debounce + processing time
-	time.Sleep(fileWatchDebounce + 200*time.Millisecond)
-
-	// Verify cache was invalidated
-	fs.mu.RLock()
-	cacheSize := len(fs.secretsCache)
-	fs.mu.RUnlock()
-
-	if cacheSize != 0 {
-		t.Errorf("Expected cache to be invalidated after file change, got %d entries", cacheSize)
+func TestQuoteWSLPath(t *testing.T) {
+	const path = `/mnt/c/Users/O'Neil (Work)/$temp/secrets.yaml`
+	const want = `'/mnt/c/Users/O'\''Neil (Work)/$temp/secrets.yaml'`
+	if got := quoteWSLPath(path); got != want {
+		t.Errorf("quoteWSLPath(%q) = %q, want %q", path, got, want)
 	}
 }
 
-func TestFileWatcherDebouncing(t *testing.T) {
-	// Create a temporary test file
-	tmpDir := t.TempDir()
-	testFile := filepath.Join(tmpDir, "test-secrets-debounce.yaml")
-
-	initialContent := []byte("key1: value1\n")
-	if err := os.WriteFile(testFile, initialContent, 0644); err != nil {
-		t.Fatalf("Failed to create test file: %v", err)
+func TestExtractKey(t *testing.T) {
+	tree, err := decodeSecretsTree([]byte(`{"nested":{"text":"value","number":9007199254740993,"flag":true,"list":[1,2]}}`))
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	// Create a mock SopsFS
-	fs := &SopsFS{
-		secretsPath:  testFile,
-		secretsCache: make(map[string]cachedSecret),
-		secretsTree:  map[string]interface{}{"key1": "value1"},
-		stopWatch:    make(chan struct{}),
-	}
-
-	// Add multiple cache entries
-	for i := 0; i < 5; i++ {
-		key := "/secrets/key" + string(rune('1'+i))
-		fs.secretsCache[key] = cachedSecret{
-			value:     "value",
-			timestamp: time.Now(),
+	for key, want := range map[string]string{
+		"text":   "value",
+		"number": "9007199254740993",
+		"flag":   "true",
+		"list":   "[1 2]",
+	} {
+		got, err := extractKey(tree, []string{"nested", key})
+		if err != nil || got != want {
+			t.Errorf("extractKey(nested/%s) = %q, %v, want %q", key, got, err, want)
 		}
 	}
+	for _, path := range [][]string{{"nested", "missing"}, {"nested", "text", "child"}} {
+		if _, err := extractKey(tree, path); !errors.Is(err, ErrNotFound) {
+			t.Errorf("extractKey(%v) returned %v, want ErrNotFound", path, err)
+		}
+	}
+}
 
-	// Start the file watcher
-	if err := fs.startFileWatcher(); err != nil {
-		t.Fatalf("Failed to start file watcher: %v", err)
+func TestSecretsCache(t *testing.T) {
+	loads := 0
+	fs := &SopsFS{
+		loadSecrets: func() (map[string]any, error) {
+			loads++
+			return map[string]any{"first": "one", "second": "two"}, nil
+		},
+	}
+
+	for path, want := range map[string]string{
+		"/secrets/first":  "one",
+		"/secrets/second": "two",
+	} {
+		if got, err := fs.readSecret(path); err != nil || got != want {
+			t.Fatalf("readSecret(%q) = %q, %v, want %q", path, got, err, want)
+		}
+	}
+	if loads != 1 {
+		t.Fatalf("read two keys with %d loads, want one", loads)
+	}
+
+	fs.secretsLoaded = time.Now().Add(-secretCacheTTL)
+	if _, err := fs.readSecret("/secrets/first"); err != nil {
+		t.Fatal(err)
+	}
+	if loads != 2 {
+		t.Errorf("got %d total loads after cache expiry, want two", loads)
+	}
+}
+
+func TestFileWatcherReloadsCache(t *testing.T) {
+	testFile := filepath.Join(t.TempDir(), "secrets.json")
+	if err := os.WriteFile(testFile, []byte(`{"key":"initial"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	loads := make(chan struct{}, 8)
+	fs, err := NewSopsFS(func() (map[string]any, error) {
+		loads <- struct{}{}
+		data, err := os.ReadFile(testFile)
+		if err != nil {
+			return nil, err
+		}
+		return decodeSecretsTree(data)
+	}, testFile)
+	if err != nil {
+		t.Fatal(err)
 	}
 	defer fs.StopWatcher()
+	<-loads
 
-	initialCacheSize := len(fs.secretsCache)
-	if initialCacheSize != 5 {
-		t.Fatalf("Expected 5 initial cache entries, got %d", initialCacheSize)
-	}
-
-	// Make multiple rapid changes within the debounce window
-	for i := 0; i < 5; i++ {
-		content := []byte("key1: modified" + string(rune('1'+i)) + "\n")
-		if err := os.WriteFile(testFile, content, 0644); err != nil {
-			t.Fatalf("Failed to write test file: %v", err)
+	for _, content := range []string{`{"key":"intermediate"}`, `{"key":"updated"}`} {
+		if err := os.WriteFile(testFile, []byte(content), 0600); err != nil {
+			t.Fatal(err)
 		}
-		time.Sleep(50 * time.Millisecond) // Rapid changes within debounce window
 	}
 
-	// Wait for debounce to complete
-	time.Sleep(fileWatchDebounce + 300*time.Millisecond)
+	select {
+	case <-loads:
+	case <-time.After(5 * time.Second):
+		t.Fatal("file watcher did not reload the cache")
+	}
+	if got, err := fs.readSecret("/secrets/key"); err != nil || got != "updated" {
+		t.Errorf("readSecret after file change = %q, %v, want updated", got, err)
+	}
 
-	// Verify cache was cleared (debouncing should still result in cache invalidation)
-	fs.mu.RLock()
-	finalCacheSize := len(fs.secretsCache)
-	fs.mu.RUnlock()
-
-	if finalCacheSize != 0 {
-		t.Errorf("Expected cache to be cleared after debounced changes, got %d entries", finalCacheSize)
+	select {
+	case <-loads:
+		t.Error("file watcher reloaded more than once for rapid changes")
+	case <-time.After(2 * fileWatchDebounce):
 	}
 }
